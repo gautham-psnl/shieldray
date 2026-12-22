@@ -8,7 +8,12 @@ import (
 	"fmt"
 	"encoding/json"
 	"bytes"
-"net/http"
+    "net/http"
+    "sync"
+    "time"
+    "math/rand"
+    "math"
+    "log/slog"
 )
 
 type Delivery struct {
@@ -19,6 +24,130 @@ type Delivery struct {
 	Payload     json.RawMessage `json:"payload"`
 	EndpointURL string `json:"endpoint_url"`
 }
+
+func StartWorkers(
+    ctx context.Context,
+    db *sql.DB,
+    client *http.Client,
+    count int,
+) *sync.WaitGroup {
+
+    var wg sync.WaitGroup
+
+    wg.Add(count)
+
+    for i := 0; i < count; i++ {
+        workerID := fmt.Sprintf("worker-%d", i+1)
+    
+        go func() {
+            defer wg.Done()
+            RunWorker(ctx, db, client, workerID)
+        }()
+    }
+
+    return &wg
+}
+
+
+
+func RunWorker(
+    ctx context.Context,
+    db *sql.DB,
+    client *http.Client,
+    workerID string,
+) {
+    for {
+        if ctx.Err() != nil {
+            return
+        }
+
+        processed,err := ProcessDelivery(ctx, db, client,workerID)
+        if err != nil {
+            slog.Error("delivery processing failed", "error", err)
+        }
+        if !processed{
+            select{
+            case<-ctx.Done():
+                    return
+                case <-time.After(500 * time.Millisecond):
+            }
+        }
+    }
+}
+
+
+
+func ProcessDelivery(
+    ctx context.Context,
+    db *sql.DB,
+    client *http.Client,
+    workerID string,
+) (bool,error) {
+
+    delivery, err := ClaimDelivery(ctx, db)
+    if err != nil {
+        return false,fmt.Errorf("claim delivery: %w", err)
+    }
+
+    if delivery == nil {
+        return false,nil
+    }
+    slog.Info(
+        "delivery claimed",
+        "delivery_id", delivery.DeliveryID,
+        "worker_id", workerID,
+    )
+    err = SendDelivery(ctx, client, delivery)
+
+    if err != nil {
+        _, markErr := MarkFailed(
+            ctx,
+            db,
+            delivery.DeliveryID,
+            delivery.LeaseToken,
+        )
+        if markErr != nil {
+            return false,fmt.Errorf("send failed: %v; mark failed: %w", err, markErr)
+        }
+        slog.Error(
+            "delivery failed; retry scheduled or dead-lettered",
+            "delivery_id", delivery.DeliveryID,
+            "worker_id", workerID,
+            "error", err,
+        )
+        return true,nil
+    }
+
+    var updated bool
+
+    updated, err = MarkDelivered(
+        ctx,
+        db,
+        delivery.DeliveryID,
+        delivery.LeaseToken,
+    )
+    if err != nil {
+        return false,fmt.Errorf("mark delivered: %w", err)
+    }
+    if updated==false {
+        slog.Warn(
+            "delivery ownership lost; could not mark delivered",
+            "delivery_id", delivery.DeliveryID,
+            "worker_id", workerID,
+        )
+        return true, nil
+    }
+    
+    slog.Info(
+        "delivery completed",
+        "delivery_id", delivery.DeliveryID,
+        "worker_id", workerID,
+    )
+
+    return true,nil
+}
+
+
 
 func ClaimDelivery(ctx context.Context, db *sql.DB) (*Delivery, error) {
     tx, err := db.BeginTx(ctx, nil)
@@ -98,6 +227,41 @@ func ClaimDelivery(ctx context.Context, db *sql.DB) (*Delivery, error) {
 
     return &delivery, nil
 }
+
+
+
+func SendDelivery(
+    ctx context.Context,
+    client *http.Client,
+    delivery *Delivery,
+) error {
+    req, err := http.NewRequestWithContext(
+        ctx,
+        http.MethodPost,
+        delivery.EndpointURL,
+        bytes.NewReader(delivery.Payload),
+    )
+    if err != nil {
+        return fmt.Errorf("create HTTP request: %w", err)
+    }
+
+    req.Header.Set("Content-Type", "application/json")
+    req.Header.Set("Idempotency-Key", fmt.Sprint(delivery.EventID))
+
+    resp, err := client.Do(req)
+    if err != nil {
+        return fmt.Errorf("send delivery: %w", err)
+    }
+    defer resp.Body.Close()
+
+    if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+        return fmt.Errorf("endpoint returned status %d", resp.StatusCode)
+    }
+
+    return nil
+}
+
+
 
 func MarkDelivered(
 	ctx context.Context,
@@ -232,97 +396,10 @@ func retryDelay(attempt int) time.Duration{
 }
 
 
-func SendDelivery(
-    ctx context.Context,
-    client *http.Client,
-    delivery *Delivery,
-) error {
-    req, err := http.NewRequestWithContext(
-        ctx,
-        http.MethodPost,
-        delivery.EndpointURL,
-        bytes.NewReader(delivery.Payload),
-    )
-    if err != nil {
-        return fmt.Errorf("create HTTP request: %w", err)
-    }
 
-    req.Header.Set("Content-Type", "application/json")
-    req.Header.Set("Idempotency-Key", fmt.Sprint(delivery.EventID))
 
-    resp, err := client.Do(req)
-    if err != nil {
-        return fmt.Errorf("send delivery: %w", err)
-    }
-    defer resp.Body.Close()
 
-    if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-        return fmt.Errorf("endpoint returned status %d", resp.StatusCode)
-    }
 
-    return nil
-}
 
-func ProcessDelivery(
-    ctx context.Context,
-    db *sql.DB,
-    client *http.Client,
-) error {
 
-    delivery, err := ClaimDelivery(ctx, db)
-    if err != nil {
-        return fmt.Errorf("claim delivery: %w", err)
-    }
 
-    if delivery == nil {
-        return nil
-    }
-
-    err = SendDelivery(ctx, client, delivery)
-
-    if err != nil {
-        _, markErr := MarkFailed(
-            ctx,
-            db,
-            delivery.DeliveryID,
-            delivery.LeaseToken,
-        )
-        if markErr != nil {
-            return fmt.Errorf("send failed: %v; mark failed: %w", err, markErr)
-        }
-
-        return nil
-    }
-
-    _, err = MarkDelivered(
-        ctx,
-        db,
-        delivery.DeliveryID,
-        delivery.LeaseToken,
-    )
-
-    if err != nil {
-        return fmt.Errorf("mark delivered: %w", err)
-    }
-
-    return nil
-}
-
-func RunWorker(
-    ctx context.Context,
-    db *sql.DB,
-    client *http.Client,
-) {
-    for {
-        select {
-        case <-ctx.Done():
-            return
-        default:
-        }
-
-        err := ProcessDelivery(ctx, db, client)
-        if err != nil {
-            slog.Error("delivery processing failed", "error", err)
-        }
-    }
-}

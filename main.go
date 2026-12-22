@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"strconv"
 	"time"
+	"github.com/gautham-psnl/shieldrelay/delivery"
 )
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -72,11 +73,19 @@ func main() {
 	defer db.Close()
 
 	slog.Info("Connected to PostgreSQL successfully")
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+	}
+	slog.Info("HTTP client created successfully")
+	wg := delivery.StartWorkers(ctx, db, client, 3)
+	slog.Info("Workers started successfully")
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/v1/events", createEventHandler(db))
 	mux.HandleFunc("/slow", slowHandler)
+	mux.HandleFunc("/receiver/webhook", idempotentReceiverHandler(db))
 
 	server := &http.Server{
 		Addr:    ":" + port,
@@ -99,6 +108,11 @@ func main() {
 	<-stop
 
 	slog.Info("Shutdown signal received")
+	
+
+	// When shutting down:
+	cancel()
+	wg.Wait()
 
 	// Separate context for server shutdown
 	shutdownCtx, shutdownCancel := context.WithTimeout(
