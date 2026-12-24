@@ -97,25 +97,79 @@ func ProcessDelivery(
         "delivery_id", delivery.DeliveryID,
         "worker_id", workerID,
     )
+
     err = SendDelivery(ctx, client, delivery)
 
+
     if err != nil {
-        _, markErr := MarkFailed(
+        var httpErr *HTTPStatusError
+    
+        // Check whether the error contains an HTTP status error.
+        if errors.As(err, &httpErr) {
+            status := httpErr.StatusCode
+    
+            // 4xx errors are permanent, except 429.
+            if status >= 400 && status < 500 && status != http.StatusTooManyRequests {
+                slog.Error(
+                    "delivery permanently failed",
+                    "delivery_id", delivery.DeliveryID,
+                    "status_code", status,
+                    "error", err,
+                )
+                updated, markErr := MarkDead(
+                    ctx,
+                    db,
+                    delivery.DeliveryID,
+                    delivery.LeaseToken,
+                )
+                
+                if markErr != nil {
+                    return false, fmt.Errorf("mark delivery as dead: %w", markErr)
+                }
+                
+                if !updated {
+                    slog.Warn(
+                        "delivery ownership lost; could not mark dead",
+                        "delivery_id", delivery.DeliveryID,
+                        "worker_id", workerID,
+                    )
+                    return true, nil
+                }
+                
+                return true, nil
+            }
+        }
+    
+        // Retry HTTP 429, 5xx and network errors.
+
+
+        updated, markErr := MarkFailed(
             ctx,
             db,
             delivery.DeliveryID,
             delivery.LeaseToken,
         )
+        
         if markErr != nil {
-            return false,fmt.Errorf("send failed: %v; mark failed: %w", err, markErr)
+            return false, fmt.Errorf("schedule retry: %w", markErr)
         }
-        slog.Error(
+        
+        if !updated {
+            slog.Warn(
+                "delivery ownership lost; could not schedule retry",
+                "delivery_id", delivery.DeliveryID,
+                "worker_id", workerID,
+            )
+            return true, nil
+        }
+    
+        slog.Warn(
             "delivery failed; retry scheduled or dead-lettered",
             "delivery_id", delivery.DeliveryID,
-            "worker_id", workerID,
             "error", err,
         )
-        return true,nil
+    
+        return true, nil
     }
 
     var updated bool
@@ -228,7 +282,13 @@ func ClaimDelivery(ctx context.Context, db *sql.DB) (*Delivery, error) {
     return &delivery, nil
 }
 
+type HTTPStatusError struct {
+    StatusCode int
+}
 
+func (e *HTTPStatusError) Error() string {
+    return fmt.Sprintf("endpoint returned status %d", e.StatusCode)
+}
 
 func SendDelivery(
     ctx context.Context,
@@ -249,15 +309,18 @@ func SendDelivery(
     req.Header.Set("Idempotency-Key", fmt.Sprint(delivery.EventID))
 
     resp, err := client.Do(req)
+
     if err != nil {
         return fmt.Errorf("send delivery: %w", err)
     }
+
     defer resp.Body.Close()
 
-    if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-        return fmt.Errorf("endpoint returned status %d", resp.StatusCode)
+    if resp.StatusCode<200 || resp.StatusCode>299{
+        err = &HTTPStatusError{StatusCode: resp.StatusCode}
+        return fmt.Errorf("Delivery error status code: %w", err)
     }
-
+    
     return nil
 }
 
@@ -382,6 +445,39 @@ func MarkFailed(
 
     return true, nil
 }
+
+func MarkDead(
+    ctx context.Context,
+    db *sql.DB,
+    deliveryID int64,
+    leaseToken string,
+) (bool, error) {
+
+    query := `
+        UPDATE deliveries
+        SET
+            status = 'dead',
+            next_attempt_at = NULL,
+            leased_until = NULL,
+            lease_token = NULL
+        WHERE id = $1
+          AND lease_token = $2
+          AND status = 'processing';
+    `
+
+    result, err := db.ExecContext(ctx, query, deliveryID, leaseToken)
+    if err != nil {
+        return false, fmt.Errorf("mark delivery as dead: %w", err)
+    }
+
+    rowsAffected, err := result.RowsAffected()
+    if err != nil {
+        return false, fmt.Errorf("check affected rows: %w", err)
+    }
+
+    return rowsAffected > 0, nil
+}
+
 
 func retryDelay(attempt int) time.Duration{
 	base:=5.0
