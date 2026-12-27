@@ -70,6 +70,7 @@ func main() {
 		slog.Error("Database connection failed", "error", err)
 		os.Exit(1)
 	}
+
 	defer db.Close()
 
 	slog.Info("Connected to PostgreSQL successfully")
@@ -81,11 +82,13 @@ func main() {
 	wg := delivery.StartWorkers(ctx, db, client, 3)
 	slog.Info("Workers started successfully")
 
+	limiter := NewRateLimiter(5, 5)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler)
 	mux.HandleFunc("/v1/events", createEventHandler(db))
 	mux.HandleFunc("/slow", slowHandler)
-	mux.HandleFunc("/receiver/webhook", idempotentReceiverHandler(db))
+	mux.HandleFunc("/receiver/webhook", idempotentReceiverHandler(db,limiter))
 
 	server := &http.Server{
 		Addr:    ":" + port,

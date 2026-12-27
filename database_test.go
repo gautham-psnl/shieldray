@@ -1,32 +1,33 @@
 package main
 
 import (
+    "context"
+    "encoding/json"
     "fmt"
     "testing"
     "time"
-	"database/sql"
-	"errors"
-    "context"
 )
 
-func TestInsertEvent(t *testing.T) {
+func TestInsertEventTransaction(t *testing.T) {
     db, err := connectDB()
     if err != nil {
         t.Fatal(err)
     }
     defer db.Close()
 
+    ctx := context.Background()
     eventID := fmt.Sprintf("evt_test_%d", time.Now().UnixNano())
 
-    ctx := context.Background()
+    payload := json.RawMessage(`{"order_id":123}`)
 
-    err = insertEvent(ctx, db, eventID, "order.created")
+    err = insertEventTransaction(
+        ctx, db, eventID, "order.created", payload,
+    )
     if err != nil {
         t.Fatal(err)
     }
 
     var eventType string
-
     err = db.QueryRowContext(
         ctx,
         "SELECT event_type FROM events WHERE event_id = $1",
@@ -42,42 +43,38 @@ func TestInsertEvent(t *testing.T) {
     }
 }
 
-
-func TestGetEventType(t *testing.T) {
+func TestDuplicateEventDoesNotCreateDuplicate(t *testing.T) {
     db, err := connectDB()
     if err != nil {
         t.Fatal(err)
     }
     defer db.Close()
 
+    ctx := context.Background()
     eventID := fmt.Sprintf("evt_test_%d", time.Now().UnixNano())
-    ctx:=context.Background()
-    err = insertEvent(ctx, db, eventID, "order.created")
+    payload := json.RawMessage(`{"order_id":123}`)
+
+    for i := 0; i < 2; i++ {
+        err := insertEventTransaction(
+            ctx, db, eventID, "order.created", payload,
+        )
+        if err != nil {
+            t.Fatal(err)
+        }
+    }
+
+    var count int
+    err = db.QueryRowContext(
+        ctx,
+        "SELECT COUNT(*) FROM events WHERE event_id = $1",
+        eventID,
+    ).Scan(&count)
+
     if err != nil {
         t.Fatal(err)
     }
 
-    eventType, err := getEventType(db, eventID)
-    if err != nil {
-        t.Fatal(err)
-    }
-
-    if eventType != "order.created" {
-        t.Fatalf("expected order.created, got %s", eventType)
-    }
-}
-
-
-func TestGetEventTypeNotFound(t *testing.T) {
-    db, err := connectDB()
-    if err != nil {
-        t.Fatal(err)
-    }
-    defer db.Close()
-
-    _, err = getEventType(db, "evt_does_not_exist")
-
-    if !errors.Is(err, sql.ErrNoRows) {
-        t.Fatalf("expected sql.ErrNoRows, got %v", err)
+    if count != 1 {
+        t.Fatalf("expected 1 event, got %d", count)
     }
 }

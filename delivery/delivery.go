@@ -14,6 +14,7 @@ import (
     "math/rand"
     "math"
     "log/slog"
+    "strconv"
 )
 
 type Delivery struct {
@@ -82,16 +83,17 @@ func ProcessDelivery(
     db *sql.DB,
     client *http.Client,
     workerID string,
-) (bool,error) {
+) (bool, error) {
 
     delivery, err := ClaimDelivery(ctx, db)
     if err != nil {
-        return false,fmt.Errorf("claim delivery: %w", err)
+        return false, fmt.Errorf("claim delivery: %w", err)
     }
 
     if delivery == nil {
-        return false,nil
+        return false, nil
     }
+
     slog.Info(
         "delivery claimed",
         "delivery_id", delivery.DeliveryID,
@@ -100,60 +102,58 @@ func ProcessDelivery(
 
     err = SendDelivery(ctx, client, delivery)
 
-
     if err != nil {
         var httpErr *HTTPStatusError
-    
-        // Check whether the error contains an HTTP status error.
+        retryAfter := ""
+
         if errors.As(err, &httpErr) {
             status := httpErr.StatusCode
-    
-            // 4xx errors are permanent, except 429.
-            if status >= 400 && status < 500 && status != http.StatusTooManyRequests {
-                slog.Error(
-                    "delivery permanently failed",
-                    "delivery_id", delivery.DeliveryID,
-                    "status_code", status,
-                    "error", err,
-                )
+
+            // Permanent 4xx errors, except 429.
+            if status >= 400 && status < 500 &&
+                status != http.StatusTooManyRequests {
+
                 updated, markErr := MarkDead(
                     ctx,
                     db,
                     delivery.DeliveryID,
                     delivery.LeaseToken,
                 )
-                
+
                 if markErr != nil {
                     return false, fmt.Errorf("mark delivery as dead: %w", markErr)
                 }
-                
+
                 if !updated {
                     slog.Warn(
                         "delivery ownership lost; could not mark dead",
                         "delivery_id", delivery.DeliveryID,
                         "worker_id", workerID,
                     )
-                    return true, nil
                 }
-                
+
                 return true, nil
             }
+
+            // Extract Retry-After only for HTTP 429.
+            if status == http.StatusTooManyRequests {
+                retryAfter = httpErr.RetryAfter
+            }
         }
-    
-        // Retry HTTP 429, 5xx and network errors.
 
-
+        // Retry 429, 5xx and network errors.
         updated, markErr := MarkFailed(
             ctx,
             db,
             delivery.DeliveryID,
             delivery.LeaseToken,
+            retryAfter,
         )
-        
+
         if markErr != nil {
             return false, fmt.Errorf("schedule retry: %w", markErr)
         }
-        
+
         if !updated {
             slog.Warn(
                 "delivery ownership lost; could not schedule retry",
@@ -162,28 +162,27 @@ func ProcessDelivery(
             )
             return true, nil
         }
-    
+
         slog.Warn(
             "delivery failed; retry scheduled or dead-lettered",
             "delivery_id", delivery.DeliveryID,
             "error", err,
         )
-    
+
         return true, nil
     }
 
-    var updated bool
-
-    updated, err = MarkDelivered(
+    updated, err := MarkDelivered(
         ctx,
         db,
         delivery.DeliveryID,
         delivery.LeaseToken,
     )
     if err != nil {
-        return false,fmt.Errorf("mark delivered: %w", err)
+        return false, fmt.Errorf("mark delivered: %w", err)
     }
-    if updated==false {
+
+    if !updated {
         slog.Warn(
             "delivery ownership lost; could not mark delivered",
             "delivery_id", delivery.DeliveryID,
@@ -191,15 +190,17 @@ func ProcessDelivery(
         )
         return true, nil
     }
-    
+
     slog.Info(
         "delivery completed",
         "delivery_id", delivery.DeliveryID,
         "worker_id", workerID,
     )
 
-    return true,nil
+    return true, nil
 }
+
+
 
 
 
@@ -284,6 +285,7 @@ func ClaimDelivery(ctx context.Context, db *sql.DB) (*Delivery, error) {
 
 type HTTPStatusError struct {
     StatusCode int
+    RetryAfter  string
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -317,7 +319,10 @@ func SendDelivery(
     defer resp.Body.Close()
 
     if resp.StatusCode<200 || resp.StatusCode>299{
-        err = &HTTPStatusError{StatusCode: resp.StatusCode}
+        err = &HTTPStatusError{
+            StatusCode: resp.StatusCode,
+            RetryAfter: resp.Header.Get("Retry-After"),
+        }
         return fmt.Errorf("Delivery error status code: %w", err)
     }
     
@@ -361,6 +366,7 @@ func MarkFailed(
     db *sql.DB,
     deliveryID int64,
     leaseToken string,
+    retryAfter string,
 ) (bool, error) {
 
     // 1. Start a transaction
@@ -392,10 +398,20 @@ func MarkFailed(
     if err != nil {
         return false, fmt.Errorf("get attempt count: %w", err)
     }
+    var delay time.Duration
 
-    // 3. Calculate retry delay
-    delay := retryDelay(attempt)
+    if retryAfter != "" {
+        delay, err = parseRetryAfter(retryAfter)
+        if err != nil {
+            // Fall back to exponential backoff.
+            delay = retryDelay(attempt)
+        }
+    } else {
+        delay = retryDelay(attempt)
+    }
+
     delaySeconds := delay.Seconds()
+    
 
     // 4. Update delivery state
     query = `
@@ -445,6 +461,35 @@ func MarkFailed(
 
     return true, nil
 }
+
+
+
+func parseRetryAfter(value string) (time.Duration, error) {
+    // Format 1: Number of seconds.
+    seconds, err := strconv.Atoi(value)
+    if err == nil {
+        if seconds < 0 {
+            return 0, fmt.Errorf("negative Retry-After value")
+        }
+
+        return time.Duration(seconds) * time.Second, nil
+    }
+
+    // Format 2: HTTP date.
+    retryTime, err := http.ParseTime(value)
+    if err != nil {
+        return 0, fmt.Errorf("invalid Retry-After value: %w", err)
+    }
+
+    delay := time.Until(retryTime)
+
+    if delay < 0 {
+        delay = 0
+    }
+
+    return delay, nil
+}
+
 
 func MarkDead(
     ctx context.Context,

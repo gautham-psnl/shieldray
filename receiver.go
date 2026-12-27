@@ -13,7 +13,7 @@ import (
 	"github.com/gautham-psnl/shieldrelay/event"
 )
 
-func idempotentReceiverHandler(db *sql.DB) http.HandlerFunc {
+func idempotentReceiverHandler(db *sql.DB, limiter *RateLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// 1. Check HTTP method
 		if r.Method != http.MethodPost {
@@ -25,6 +25,16 @@ func idempotentReceiverHandler(db *sql.DB) http.HandlerFunc {
 
 		// 2. Limit request body to 1 MiB
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
+		if !limiter.Allow() {
+			w.Header().Set("Retry-After", "1")
+			http.Error(
+				w,
+				"Rate limit exceeded",
+				http.StatusTooManyRequests,
+			)
+			return
+		}
 
 		// 3. Decode incoming JSON
 		var evt event.Event
